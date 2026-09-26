@@ -1,0 +1,98 @@
+# Sentinel KYC: agentic AML/KYC onboarding pipeline
+
+This is a full-stack onboarding pipeline for Anti-Money Laundering (AML) and Know Your Customer (KYC) checks. An **LLM agent** screens each applicant in place of a rigid rule engine. A strict **state machine** controls the lifecycle, and a **Human-in-the-Loop** case file keeps a regulator-grade audit trail.
+
+**Stack:** Next.js 15 (App Router) · Tailwind CSS · shadcn/ui · Next.js API routes · Google Genkit + Gemini · PostgreSQL via Prisma 7 (driver adapter, JSONB audit trail)
+
+```
+DATA_INGESTION ──► AI_AGENTIC_SCREENING ──► DYNAMIC_RISK_ROUTING ──┬──► ACTIVE            (LOW, auto-approve)
+   4 files staged     OCR · biometrics · LLM     deterministic rules  ├──► EDD_QUEUE ──┐     (MEDIUM)
+                              │                                       └──► HUMAN_IN_THE_LOOP (HIGH)
+                              └── agent error (fail-safe) ──────────────►      ▲       │
+                                                                               └───────┘
+                                                              analyst decision + justification ──► ACTIVE / REJECTED
+```
+
+## Quick start
+
+```bash
+cp .env.example .env
+docker compose up -d                 # Postgres 16 on :5432
+npm install                          # also runs `prisma generate`
+npx prisma migrate deploy            # applies prisma/migrations
+npm run dev                          # http://localhost:3000
+```
+
+On the board, click **Simulate 5 customers**. Each request runs through ingestion and then the mock agent (about 2 seconds). It lands in *Active*, *EDD*, or *Human in the loop* at random. Open a red card to see the case file and record a decision. `npm run db:seed` fills the board from the CLI instead.
+
+`npm test` runs the unit tests for the state machine, router, pre-screen, file validation and the three mock-agent scenarios.
+
+### Live LLM mode
+
+```bash
+AGENT_MODE=live GEMINI_API_KEY=... GEMINI_MODEL=gemini-2.5-flash npm run dev
+```
+
+## State machine (`src/lib/state-machine.ts`)
+
+| State | Entry criteria | Exit criteria (enforced) |
+|---|---|---|
+| `DATA_INGESTION` | Client initiates onboarding | Passport **PDF**, utility bill **JPEG**, selfie **PNG** and transactions **CSV** are all staged. Each is validated by extension, MIME type and magic bytes, then SHA-256 hashed. |
+| `AI_AGENTIC_SCREENING` | Complete payload | Agent output passes `ScreeningResultSchema` (zod), including `confidence_score`, `aml_hit_count` and `audit_summary`. On agent error it goes to HITL; failures are never auto-approved. |
+| `DYNAMIC_RISK_ROUTING` | Valid result persisted | The only allowed target is the one `routeRisk()` selects |
+| `EDD_QUEUE` | Minor discrepancy, no AML hits | Analyst decision plus justification of at least 20 chars, or escalation to HITL |
+| `HUMAN_IN_THE_LOOP` | Sanctions hit, flagged transaction, escalation, or agent failure | Analyst name plus justification of at least 20 chars. Moves to `ACTIVE` or `REJECTED`. |
+
+Every transition runs in `transition()` (`src/lib/pipeline.ts`), which:
+1. takes a `SELECT … FOR UPDATE` row lock,
+2. checks that the current state matches the expected one (so double-submits get a 409),
+3. re-evaluates the exit criteria with `assertTransition()`,
+4. commits the new state **and** appends a `STATE_TRANSITION` event to `ai_audit_trail` in the same transaction.
+
+Agent steps are appended with an atomic JSONB concat (`ai_audit_trail || $1::jsonb`).
+
+### Risk router (`src/lib/risk-router.ts`)
+
+The router is deterministic code. The LLM supplies evidence; the router makes the decision.
+
+1. **R1:** sanctions hit, any flagged transaction, or `aml_hit_count > 0` → `HUMAN_IN_THE_LOOP`
+2. **R2:** any discrepancy, face match ≤ 95%, or failed liveness → `EDD_QUEUE`
+3. **R3:** face match > 95% **and** `aml_hit_count == 0` → `ACTIVE`
+
+R2 is checked before R3, so a misspelled name on a utility bill can never be auto-approved, even with a 99% face match.
+
+## Agent layer (`src/lib/agent/`)
+
+- **`mock-agent.ts`** (default): runs OCR, biometric and transaction steps on the real uploaded payload, waits about 2 seconds, then **randomly returns one of the three routing outcomes**. Its findings come from the customer's actual CSV rows, so the case file is realistic.
+- **`genkit-agent.ts`**: Genkit `ai.generate()` against Gemini, with a strict system prompt (`prompts.ts`), a zod output schema and `temperature: 0`. Post-validation removes flags that cite txn_ids not in the CSV, and `aml_hit_count` is recomputed from the evidence.
+- **`tools.ts`**: CSV parsing, a rule-based pre-screen (tax havens, high-risk jurisdictions, crypto exchanges, structuring below 10k) that gives the LLM hints, and the mocked OCR and biometric vendor APIs.
+
+## Analyst case file (`/cases/[id]`)
+
+The case file is a pre-packaged dossier, not a set of raw PDFs:
+- routing rule fired and the reasons behind it; `audit_summary`; confidence, AML hits, face match and discrepancies
+- the agent's step-by-step reasoning chain
+- suspicious transactions, each with typology, severity and a specific reason, plus a full-ledger view with flagged rows highlighted
+- identity verification: declared vs OCR fields, face-match bar against the threshold, discrepancies and sanctions hits
+- source evidence as metadata with SHA-256 hashes
+- a timestamped, append-only audit trail with JSON export
+- a decision panel whose buttons stay disabled until the exit criteria are met (the same `checkTransition()` runs on client and server)
+
+## API
+
+| Method | Path | Purpose |
+|---|---|---|
+| `GET/POST` | `/api/requests` | List / create (`{ profile, useSampleDocuments? }`) |
+| `GET` | `/api/requests/:id` | Fetch one request |
+| `POST` | `/api/requests/:id/documents` | Multipart `passport`, `utilityBill`, `selfie`, `transactions` (or `sample=true`) |
+| `POST` | `/api/requests/:id/screen` | Retry a stuck agent run |
+| `POST` | `/api/requests/:id/decision` | `{ decision: APPROVE\|REJECT, analystName, justification }` |
+| `POST` | `/api/requests/:id/escalate` | EDD → HITL `{ analystName, reason }` |
+| `POST` | `/api/demo` | Create N dummy customers with sample docs |
+
+## Production notes
+
+- Staged files go to `./.staging`. Replace `src/lib/storage.ts` with encrypted object storage and a retention policy.
+- The screening run uses Next.js `after()`. At scale, move `runScreening()` to a job queue (the state machine already makes retries idempotent).
+- Add authentication and role-based access (analyst vs supervisor) before real use. Analyst identity is currently free text.
+- Sanctions screening is simulated. Integrate a real list provider for production.

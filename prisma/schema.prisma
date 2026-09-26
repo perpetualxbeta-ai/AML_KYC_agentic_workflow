@@ -1,0 +1,60 @@
+// AML / KYC agentic onboarding pipeline
+// State tracking lives in relational columns; unstructured agent output and the
+// regulator-facing audit trail are stored as JSONB.
+
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+/// Lifecycle states of an account-opening request.
+enum AccountState {
+  DATA_INGESTION
+  AI_AGENTIC_SCREENING
+  DYNAMIC_RISK_ROUTING
+  EDD_QUEUE
+  HUMAN_IN_THE_LOOP
+  ACTIVE
+  REJECTED
+}
+
+enum RiskLevel {
+  UNASSESSED
+  LOW
+  MEDIUM
+  HIGH
+}
+
+model AccountRequest {
+  id                   String       @id @default(cuid())
+  reference            String       @unique
+  customerName         String       @map("customer_name")
+  email                String
+  dateOfBirth          String       @map("date_of_birth")
+  nationality          String
+  address              String
+  state                AccountState @default(DATA_INGESTION)
+  riskLevel            RiskLevel    @default(UNASSESSED) @map("risk_level")
+
+  /// Staged file metadata: { passport, utilityBill, selfie, transactions }
+  documents            Json         @default("{}")
+  /// Structured agent output (confidence_score, aml_hit_count, audit_summary, ...)
+  screeningResult      Json?        @map("screening_result")
+  /// Append-only, timestamped audit trail of every agent step and state transition
+  aiAuditTrail         Json         @default("[]") @map("ai_audit_trail")
+
+  analystDecision      String?      @map("analyst_decision")
+  analystJustification String?      @map("analyst_justification")
+  analystName          String?      @map("analyst_name")
+  decidedAt            DateTime?    @map("decided_at")
+
+  createdAt            DateTime     @default(now()) @map("created_at")
+  updatedAt            DateTime     @updatedAt @map("updated_at")
+
+  @@index([state])
+  @@map("account_requests")
+}
