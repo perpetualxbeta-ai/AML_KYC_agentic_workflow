@@ -50,7 +50,7 @@ export function parseTransactionsCsv(csv: string): Transaction[] {
       date: row.date ?? "",
       description: row.description ?? "",
       counterparty: row.counterparty ?? "",
-      country: (row.country ?? "").toUpperCase(),
+      country: (row.country ?? "").trim().toUpperCase(),
       amount: Math.abs(amount),
       currency: (row.currency ?? "USD").toUpperCase(),
       direction,
@@ -86,6 +86,24 @@ export function preScreenTransactions(txns: Transaction[]): PreScreenCandidate[]
     }
   }
   return out;
+}
+
+/**
+ * Categories the agent may not silently dismiss. Crypto hits stay dismissible,
+ * because small regulated-exchange purchases are ordinary retail activity.
+ */
+export const NON_DISMISSIBLE_CATEGORIES = ["Tax haven transfer", "High-risk jurisdiction", "Possible structuring"];
+
+/**
+ * Pre-screen hits the agent left out of its flags. The CSV is customer-supplied
+ * text, so a prompt injection could talk the LLM out of flagging a transaction;
+ * this check does not depend on the LLM.
+ */
+export function findUnresolvedPreScreen(csv: string, flagged: Array<{ txn_id: string }>) {
+  const flaggedIds = new Set(flagged.map((f) => f.txn_id));
+  return preScreenTransactions(parseTransactionsCsv(csv))
+    .filter((c) => NON_DISMISSIBLE_CATEGORIES.includes(c.category) && !flaggedIds.has(c.txn.txn_id))
+    .map((c) => ({ txn_id: c.txn.txn_id, category: c.category, reason: c.reason }));
 }
 
 // ---------------------------------------------------------------------------

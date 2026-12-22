@@ -132,6 +132,10 @@ export const ScreeningResultSchema = z.object({
       reason: z.string(),
     }),
   ),
+  /** Pre-screen hits the agent did not flag. Filled in by the pipeline, never by the agent. */
+  unresolved_prescreen: z
+    .array(z.object({ txn_id: z.string(), category: z.string(), reason: z.string() }))
+    .default([]),
   reasoning: z.array(z.string()).min(1),
   agent: z.object({
     mode: z.enum(["mock", "live"]),
@@ -140,6 +144,8 @@ export const ScreeningResultSchema = z.object({
   }),
 });
 export type ScreeningResult = z.infer<typeof ScreeningResultSchema>;
+/** What an agent returns: everything except the field the pipeline fills in. */
+export type AgentResult = Omit<ScreeningResult, "unresolved_prescreen">;
 
 // ---------------------------------------------------------------------------
 // Audit trail

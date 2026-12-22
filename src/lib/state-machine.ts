@@ -53,7 +53,7 @@ export const STATE_DEFINITIONS: Record<AccountState, StateDefinition> = {
     label: "Enhanced due diligence",
     short: "EDD queue",
     description: "Medium risk. Minor discrepancies or a borderline face match need an analyst to check them.",
-    entry: "Router found a minor discrepancy and no AML hits.",
+    entry: "Router found a discrepancy, a weak identity match or a pre-screen hit the agent did not flag.",
     exit: "Analyst approves or rejects with written justification, or escalates to HITL.",
     requiresHuman: true,
   },

@@ -1,4 +1,4 @@
-import type { CustomerProfile, ScreeningResult } from "../types";
+import type { CustomerProfile, AgentResult } from "../types";
 
 export interface AgentInput {
   profile: CustomerProfile;
@@ -12,5 +12,5 @@ export type AgentStepReporter = (message: string, data?: Record<string, unknown>
 
 export interface ScreeningAgent {
   mode: "mock" | "live";
-  run(input: AgentInput, onStep: AgentStepReporter): Promise<ScreeningResult>;
+  run(input: AgentInput, onStep: AgentStepReporter): Promise<AgentResult>;
 }

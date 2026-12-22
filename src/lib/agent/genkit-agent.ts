@@ -10,12 +10,12 @@
  */
 import { genkit, z } from "genkit";
 import { googleAI } from "@genkit-ai/google-genai";
-import type { ScreeningResult } from "../types";
-import { SCREENING_SYSTEM_PROMPT } from "./prompts";
+import type { AgentResult } from "../types";
+import { buildScreeningPrompt, SCREENING_SYSTEM_PROMPT } from "./prompts";
 import { mockBiometricMatch, mockOcrPassport, parseTransactionsCsv, preScreenTransactions } from "./tools";
 import type { AgentInput, AgentStepReporter, ScreeningAgent } from "./types";
 
-const LlmFindingsSchema = z.object({
+export const LlmFindingsSchema = z.object({
   confidence_score: z.number().min(0).max(100),
   aml_hit_count: z.number().int().min(0),
   audit_summary: z.string(),
@@ -57,7 +57,7 @@ export function createGenkitAgent(): ScreeningAgent {
   const modelName = process.env.GEMINI_MODEL || "gemini-2.5-flash";
   return {
     mode: "live",
-    async run(input: AgentInput, onStep: AgentStepReporter): Promise<ScreeningResult> {
+    async run(input: AgentInput, onStep: AgentStepReporter): Promise<AgentResult> {
       const started = Date.now();
       const ai = getAi();
 
@@ -73,20 +73,7 @@ export function createGenkitAgent(): ScreeningAgent {
         candidates: candidates.map((c) => c.txn.txn_id),
       });
 
-      const prompt = [
-        "## Declared customer profile",
-        JSON.stringify(input.profile, null, 2),
-        "## Passport OCR result",
-        JSON.stringify(ocr, null, 2),
-        "## Biometric result",
-        JSON.stringify(biometric, null, 2),
-        "## Rule-based pre-screen candidates (hints only)",
-        candidates.length
-          ? candidates.map((c) => `- ${c.txn.txn_id}: ${c.category} – ${c.reason}`).join("\n")
-          : "(none)",
-        "## Transaction log (CSV)",
-        input.transactionsCsv,
-      ].join("\n\n");
+      const prompt = buildScreeningPrompt({ profile: input.profile, ocr, biometric, candidates, transactionsCsv: input.transactionsCsv });
 
       await onStep(`Invoking ${modelName} with a strict screening system prompt`, { model: modelName });
       const { output } = await ai.generate({
@@ -113,7 +100,7 @@ export function createGenkitAgent(): ScreeningAgent {
       const amlHits = output.sanctions_hits.length + flagged.filter((f) => f.severity !== "low").length;
       if (amlHits !== output.aml_hit_count) reasoning.push(`aml_hit_count recomputed deterministically: LLM reported ${output.aml_hit_count}, evidence supports ${amlHits}.`);
 
-      const result: ScreeningResult = {
+      const result: AgentResult = {
         confidence_score: output.confidence_score,
         aml_hit_count: amlHits,
         audit_summary: output.audit_summary,

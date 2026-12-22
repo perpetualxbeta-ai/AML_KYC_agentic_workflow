@@ -7,6 +7,7 @@
 import { randomUUID } from "node:crypto";
 import type { AccountRequest, Prisma } from "@/generated/prisma/client";
 import { getScreeningAgent } from "./agent";
+import { findUnresolvedPreScreen } from "./agent/tools";
 import { prisma } from "./db";
 import { buildSampleDocuments } from "./mock-documents";
 import { routeRisk } from "./risk-router";
@@ -57,37 +58,40 @@ interface TransitionOptions {
 }
 
 export async function transition(id: string, to: AccountState, opts: TransitionOptions): Promise<AccountRequest> {
-  return prisma.$transaction(async (tx) => {
-    await tx.$queryRaw`SELECT id FROM account_requests WHERE id = ${id} FOR UPDATE`;
-    const row = await tx.accountRequest.findUnique({ where: { id } });
-    if (!row) throw new PipelineError("Account request not found", 404);
+  return prisma.$transaction((tx) => transitionIn(tx, id, to, opts));
+}
 
-    const from = row.state as AccountState;
-    const expected = opts.expectedFrom && (Array.isArray(opts.expectedFrom) ? opts.expectedFrom : [opts.expectedFrom]);
-    if (expected && !expected.includes(from))
-      throw new PipelineError(`Request is in ${from}; expected ${expected.join(" or ")}`, 409);
+/** `transition()` for callers that already have a transaction open. */
+async function transitionIn(tx: Prisma.TransactionClient, id: string, to: AccountState, opts: TransitionOptions): Promise<AccountRequest> {
+  await tx.$queryRaw`SELECT id FROM account_requests WHERE id = ${id} FOR UPDATE`;
+  const row = await tx.accountRequest.findUnique({ where: { id } });
+  if (!row) throw new PipelineError("Account request not found", 404);
 
-    assertTransition(from, to, {
-      documents: row.documents as DocumentMap,
-      screeningResult: row.screeningResult,
-      ...opts.ctx,
-    });
+  const from = row.state as AccountState;
+  const expected = opts.expectedFrom && (Array.isArray(opts.expectedFrom) ? opts.expectedFrom : [opts.expectedFrom]);
+  if (expected && !expected.includes(from))
+    throw new PipelineError(`Request is in ${from}; expected ${expected.join(" or ")}`, 409);
 
-    const trail = [
-      ...((row.aiAuditTrail as unknown as AuditEvent[]) ?? []),
-      ...(opts.events ?? []),
-      event({
-        actor: opts.actor,
-        type: "STATE_TRANSITION",
-        from,
-        to,
-        message: `${STATE_DEFINITIONS[from].label} → ${STATE_DEFINITIONS[to].label}: ${opts.reason}`,
-      }),
-    ];
-    return tx.accountRequest.update({
-      where: { id },
-      data: { ...opts.data, state: to, aiAuditTrail: json(trail) },
-    });
+  assertTransition(from, to, {
+    documents: row.documents as DocumentMap,
+    screeningResult: row.screeningResult,
+    ...opts.ctx,
+  });
+
+  const trail = [
+    ...((row.aiAuditTrail as unknown as AuditEvent[]) ?? []),
+    ...(opts.events ?? []),
+    event({
+      actor: opts.actor,
+      type: "STATE_TRANSITION",
+      from,
+      to,
+      message: `${STATE_DEFINITIONS[from].label} → ${STATE_DEFINITIONS[to].label}: ${opts.reason}`,
+    }),
+  ];
+  return tx.accountRequest.update({
+    where: { id },
+    data: { ...opts.data, state: to, aiAuditTrail: json(trail) },
   });
 }
 
@@ -119,9 +123,12 @@ export interface IncomingFile {
  * the caller can start the agent.
  */
 export async function stageDocuments(id: string, files: IncomingFile[]) {
+  const assertIngesting = (state: string) => {
+    if (state !== "DATA_INGESTION") throw new PipelineError(`Documents can only be staged in DATA_INGESTION (currently ${state})`, 409);
+  };
   const row = await prisma.accountRequest.findUnique({ where: { id } });
   if (!row) throw new PipelineError("Account request not found", 404);
-  if (row.state !== "DATA_INGESTION") throw new PipelineError(`Documents can only be staged in DATA_INGESTION (currently ${row.state})`, 409);
+  assertIngesting(row.state);
 
   const errors = files.map((f) => validateDocument(f.kind, f.fileName, f.mimeType, f.data)).filter(Boolean) as string[];
   if (errors.length) throw new PipelineError(errors.join("; "), 422);
@@ -129,29 +136,32 @@ export async function stageDocuments(id: string, files: IncomingFile[]) {
   const staged = await Promise.all(files.map((f) => stageDocument(id, f.kind, f.fileName, f.mimeType, f.data, f.source)));
 
   // Merge under row lock so concurrent uploads of different files do not clobber each other.
-  const updated = await prisma.$transaction(async (tx) => {
+  // The state is checked again under the lock, and the move to screening commits with the
+  // merge, so the evidence is frozen from the moment the agent can see it.
+  return prisma.$transaction(async (tx) => {
     await tx.$queryRaw`SELECT id FROM account_requests WHERE id = ${id} FOR UPDATE`;
     const fresh = await tx.accountRequest.findUniqueOrThrow({ where: { id } });
+    assertIngesting(fresh.state);
     const docs = { ...(fresh.documents as DocumentMap) };
     for (const s of staged) docs[s.kind] = s;
     const events = staged.map((s) =>
       event({ actor: s.source === "sample" ? "system" : "client", type: "DOCUMENT_STAGED", message: `${s.kind} staged: ${s.fileName} (${(s.sizeBytes / 1024).toFixed(1)} KB)`, data: { sha256: s.sha256, mimeType: s.mimeType, source: s.source } }),
     );
-    return tx.accountRequest.update({
+    const updated = await tx.accountRequest.update({
       where: { id },
       data: { documents: json(docs), aiAuditTrail: json([...(fresh.aiAuditTrail as unknown as AuditEvent[]), ...events]) },
     });
-  });
 
-  const missing = missingDocuments(updated.documents as DocumentMap);
-  if (missing.length) return { request: updated, ready: false, missing };
+    const missing = missingDocuments(docs);
+    if (missing.length) return { request: updated, ready: false, missing };
 
-  const moved = await transition(id, "AI_AGENTIC_SCREENING", {
-    expectedFrom: "DATA_INGESTION",
-    actor: "system",
-    reason: "all 4 required documents staged",
+    const moved = await transitionIn(tx, id, "AI_AGENTIC_SCREENING", {
+      expectedFrom: "DATA_INGESTION",
+      actor: "system",
+      reason: "all 4 required documents staged",
+    });
+    return { request: moved, ready: true, missing: [] as DocumentKind[] };
   });
-  return { request: moved, ready: true, missing: [] as DocumentKind[] };
 }
 
 export async function stageSampleDocuments(id: string) {
@@ -169,11 +179,27 @@ export async function stageSampleDocuments(id: string) {
 
 const inFlight = new Set<string>();
 
+/** States `runScreening` can pick up, including after a crash part-way through. */
+export const RESUMABLE_STATES: AccountState[] = ["AI_AGENTIC_SCREENING", "DYNAMIC_RISK_ROUTING"];
+
+/** Apply the router to the stored result. Safe to repeat: the state machine refuses a second run. */
+async function completeRouting(id: string, stored: unknown) {
+  const decision = routeRisk(ScreeningResultSchema.parse(stored));
+  await transition(id, decision.state, {
+    expectedFrom: "DYNAMIC_RISK_ROUTING",
+    actor: "router",
+    reason: `${decision.riskLevel} risk. ${decision.rule}`,
+    events: [event({ actor: "router", type: "ROUTING_DECISION", message: `${decision.rule}`, data: { riskLevel: decision.riskLevel, reasons: decision.reasons } })],
+    data: { riskLevel: decision.riskLevel as RiskLevel },
+  });
+}
+
 export async function runScreening(id: string) {
   if (inFlight.has(id)) return;
   inFlight.add(id);
   try {
     const row = await prisma.accountRequest.findUnique({ where: { id } });
+    if (row?.state === "DYNAMIC_RISK_ROUTING") return await completeRouting(id, row.screeningResult);
     if (!row || row.state !== "AI_AGENTIC_SCREENING") return;
     const docs = row.documents as DocumentMap;
 
@@ -184,11 +210,12 @@ export async function runScreening(id: string) {
       const [passportPdf, utilityBillJpeg, selfiePng, csv] = await Promise.all(
         (["passport", "utilityBill", "selfie", "transactions"] as const).map((k) => readStaged(docs[k]!)),
       );
+      const transactionsCsv = csv.toString("utf8");
       const raw = await agent.run(
-        { profile: row, passportPdf, utilityBillJpeg, selfiePng, transactionsCsv: csv.toString("utf8") },
+        { profile: row, passportPdf, utilityBillJpeg, selfiePng, transactionsCsv },
         (message, data) => appendAudit(id, [event({ actor: "agent", type: "AGENT_STEP", message, data })]),
       );
-      result = ScreeningResultSchema.parse(raw);
+      result = ScreeningResultSchema.parse({ ...raw, unresolved_prescreen: findUnresolvedPreScreen(transactionsCsv, raw.flagged_transactions) });
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       // Fail-safe: never auto-approve on agent failure.
@@ -212,16 +239,9 @@ export async function runScreening(id: string) {
     });
 
     // Brief pause so the transient routing state is visible on the board.
-    await new Promise((r) => setTimeout(r, 600));
+    await new Promise((r) => setTimeout(r, Number(process.env.ROUTING_PAUSE_MS ?? 600)));
 
-    const decision = routeRisk(result);
-    await transition(id, decision.state, {
-      expectedFrom: "DYNAMIC_RISK_ROUTING",
-      actor: "router",
-      reason: `${decision.riskLevel} risk. ${decision.rule}`,
-      events: [event({ actor: "router", type: "ROUTING_DECISION", message: `${decision.rule}`, data: { riskLevel: decision.riskLevel, reasons: decision.reasons } })],
-      data: { riskLevel: decision.riskLevel as RiskLevel },
-    });
+    await completeRouting(id, result);
   } finally {
     inFlight.delete(id);
   }

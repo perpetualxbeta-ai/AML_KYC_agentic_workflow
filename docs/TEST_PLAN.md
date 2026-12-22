@@ -55,6 +55,8 @@ Reading the code turned up 11 likely defects or gaps. The first tests written sh
 | F10 | The audit trail is append-only by convention only. `transition()` rewrites the whole JSON array. No DB constraint or hash chain would detect later edits. | `pipeline.ts`, schema | Medium (regulatory) | AUD-05 |
 | F11 | A clash on the 5-character `reference` hits the unique constraint and returns a generic 500. | `pipeline.ts` `newReference` | Low | API-04 |
 
+**Status, 2026-12-22.** F1, F2, F3 and F8 were reproduced and fixed; `tests/integration/pipeline.test.ts` covers them. F7 is partly fixed: decisions and escalations need a signed-in analyst, but read access is still open. A further defect turned up in live mode, where the whole database row was sent to the LLM as the customer profile; the prompt now carries only the declared fields. F4, F5, F6 and F9 to F11 are open.
+
 ## Test levels, environments and tooling
 
 The plan uses five test levels. Keep the existing `node:test` + `tsx` runner for unit and integration tests so no new framework is added. Add Playwright for end-to-end tests, since Chromium is already the standard target.
