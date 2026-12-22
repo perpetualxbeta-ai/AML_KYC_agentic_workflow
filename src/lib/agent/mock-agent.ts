@@ -6,7 +6,7 @@
  * randomly picks one of the three routing outcomes. Findings are built from
  * the customer's actual data so the case file stays realistic.
  */
-import type { ScreeningResult } from "../types";
+import type { AgentResult } from "../types";
 import {
   HIGH_RISK_JURISDICTIONS,
   TAX_HAVEN_JURISDICTIONS,
@@ -43,7 +43,7 @@ export function createMockAgent(opts: { delayMs?: number; forceScenario?: MockSc
   const delayMs = opts.delayMs ?? 2000;
   return {
     mode: "mock",
-    async run(input: AgentInput, onStep: AgentStepReporter): Promise<ScreeningResult> {
+    async run(input: AgentInput, onStep: AgentStepReporter): Promise<AgentResult> {
       const started = Date.now();
       const scenario: MockScenario = opts.forceScenario ?? (["LOW", "MEDIUM", "HIGH"] as const)[Math.floor(Math.random() * 3)];
       const reasoning: string[] = [];
@@ -54,7 +54,7 @@ export function createMockAgent(opts: { delayMs?: number; forceScenario?: MockSc
       await onStep("OCR API extracted identity fields from passport PDF", { name: ocr.full_name, dob: ocr.date_of_birth, confidence: round1(ocr.extraction_confidence) });
       reasoning.push(`OCR read passport ${ocr.document_number}: name "${ocr.full_name}", DOB ${ocr.date_of_birth}, ${ocr.extraction_confidence.toFixed(1)}% extraction confidence.`);
 
-      const discrepancies: ScreeningResult["discrepancies"] = [];
+      const discrepancies: AgentResult["discrepancies"] = [];
       if (normalizeName(ocr.full_name) !== normalizeName(input.profile.customerName)) {
         discrepancies.push({ field: "full_name", declared: input.profile.customerName, observed: ocr.full_name, source: "Passport (OCR)", severity: "minor", explanation: "Declared name differs from the name read off the passport." });
       }
@@ -76,8 +76,8 @@ export function createMockAgent(opts: { delayMs?: number; forceScenario?: MockSc
       await onStep(`LLM analysed ${txns.length} transactions (${candidates.length} pre-screen candidates)`, { transactions: txns.length, candidates: candidates.map((c) => c.txn.txn_id) });
       reasoning.push(`Parsed ${txns.length} transactions from the CSV. The rule-based pre-screen surfaced ${candidates.length} candidate(s) for review.`);
 
-      const flagged: ScreeningResult["flagged_transactions"] = [];
-      const sanctions: ScreeningResult["sanctions_hits"] = [];
+      const flagged: AgentResult["flagged_transactions"] = [];
+      const sanctions: AgentResult["sanctions_hits"] = [];
 
       if (scenario === "MEDIUM") {
         const observed = misspell(input.profile.customerName);
@@ -111,7 +111,7 @@ export function createMockAgent(opts: { delayMs?: number; forceScenario?: MockSc
         HIGH: `${amlHits} AML hit(s): ${flagged.length} suspicious transaction(s)${sanctions.length ? ` and ${sanctions.length} sanctions list match(es)` : ""}. The customer's activity shows typologies (${[...new Set(flagged.map((f) => f.category))].join(", ") || "sanctions exposure"}) that need an analyst decision.`,
       };
 
-      const result: ScreeningResult = {
+      const result: AgentResult = {
         confidence_score: scenario === "LOW" ? between(90, 98) : scenario === "MEDIUM" ? between(74, 88) : between(80, 93),
         aml_hit_count: amlHits,
         audit_summary: summaries[scenario],

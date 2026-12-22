@@ -23,7 +23,7 @@ import { cn, formatTimestamp } from "@/lib/utils";
 
 const LIVE: AccountState[] = ["AI_AGENTIC_SCREENING", "DYNAMIC_RISK_ROUTING"];
 
-export function CaseFile({ request: r, transactions }: { request: AccountRequestDTO; transactions: Transaction[] }) {
+export function CaseFile({ request: r, transactions, analystName }: { request: AccountRequestDTO; transactions: Transaction[]; analystName: string | null }) {
   useAutoRefresh(LIVE.includes(r.state) ? 800 : null);
   const sr = r.screeningResult;
   const routing = [...r.aiAuditTrail].reverse().find((e) => e.type === "ROUTING_DECISION");
@@ -129,7 +129,7 @@ export function CaseFile({ request: r, transactions }: { request: AccountRequest
                 </CardContent>
               </Card>
 
-              <TransactionsCard flagged={sr.flagged_transactions} all={transactions} />
+              <TransactionsCard flagged={sr.flagged_transactions} unresolved={sr.unresolved_prescreen ?? []} all={transactions} />
               <IdentityCard request={r} />
             </>
           )}
@@ -139,7 +139,7 @@ export function CaseFile({ request: r, transactions }: { request: AccountRequest
 
         <div className="space-y-4">
           <div className="lg:sticky lg:top-4 space-y-4">
-            <DecisionPanel request={r} />
+            <DecisionPanel request={r} analystName={analystName} />
             <AuditTrail events={r.aiAuditTrail} reference={r.reference} />
           </div>
         </div>
@@ -204,9 +204,9 @@ function AgentWorking({ request: r }: { request: AccountRequestDTO }) {
           <CardTitle className="flex items-center gap-2"><Loader2 className="h-4 w-4 animate-spin text-violet-600" /> {STATE_DEFINITIONS[r.state].label} in progress</CardTitle>
           <CardDescription>{STATE_DEFINITIONS[r.state].exit}</CardDescription>
         </div>
-        {stale && r.state === "AI_AGENTIC_SCREENING" && (
+        {stale && (
           <Button size="sm" variant="outline" disabled={retrying} onClick={async () => { setRetrying(true); await fetch(`/api/requests/${r.id}/screen`, { method: "POST" }); }}>
-            <RefreshCw className={cn(retrying && "animate-spin")} /> Retry agent
+            <RefreshCw className={cn(retrying && "animate-spin")} /> {r.state === "AI_AGENTIC_SCREENING" ? "Retry agent" : "Resume routing"}
           </Button>
         )}
       </CardHeader>
@@ -221,7 +221,9 @@ function AgentWorking({ request: r }: { request: AccountRequestDTO }) {
   );
 }
 
-function TransactionsCard({ flagged, all }: { flagged: NonNullable<AccountRequestDTO["screeningResult"]>["flagged_transactions"]; all: Transaction[] }) {
+type Screening = NonNullable<AccountRequestDTO["screeningResult"]>;
+
+function TransactionsCard({ flagged, unresolved, all }: { flagged: Screening["flagged_transactions"]; unresolved: Screening["unresolved_prescreen"]; all: Transaction[] }) {
   const [showAll, setShowAll] = useState(false);
   const flaggedIds = new Set(flagged.map((f) => f.txn_id));
   return (
@@ -236,7 +238,12 @@ function TransactionsCard({ flagged, all }: { flagged: NonNullable<AccountReques
         )}
       </CardHeader>
       <CardContent>
-        {!showAll && flagged.length === 0 && (
+        {unresolved.length > 0 && (
+          <p className="mb-2 flex items-center gap-2 rounded-md bg-amber-50 p-3 text-xs text-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
+            <AlertTriangle className="h-4 w-4 shrink-0" /> Not flagged by the agent, but matched the pre-screen: {unresolved.map((u) => `${u.txn_id} (${u.category})`).join(", ")}. Check these before deciding.
+          </p>
+        )}
+        {!showAll && flagged.length === 0 && unresolved.length === 0 && (
           <p className="flex items-center gap-2 rounded-md bg-emerald-50 p-3 text-xs text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300">
             <ShieldCheck className="h-4 w-4" /> No transactions matched an AML typology.
           </p>

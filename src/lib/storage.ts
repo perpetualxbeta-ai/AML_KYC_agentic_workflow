@@ -38,14 +38,16 @@ export async function stageDocument(
   const dir = path.join(STAGING_DIR, requestId);
   await mkdir(dir, { recursive: true });
   const safe = path.basename(fileName).replace(/[^\w.-]/g, "_");
-  const stagedPath = path.join(dir, `${kind}-${safe}`);
+  const sha256 = createHash("sha256").update(data).digest("hex");
+  // The hash is part of the path, so a later upload can never replace the bytes of an earlier one.
+  const stagedPath = path.join(dir, `${kind}-${sha256.slice(0, 16)}-${safe}`);
   await writeFile(stagedPath, data);
   return {
     kind,
     fileName: safe,
     mimeType: mimeType || DOCUMENT_REQUIREMENTS[kind].mime[0],
     sizeBytes: data.length,
-    sha256: createHash("sha256").update(data).digest("hex"),
+    sha256,
     stagedPath: path.relative(process.cwd(), stagedPath),
     stagedAt: new Date().toISOString(),
     source,
@@ -53,5 +55,8 @@ export async function stageDocument(
 }
 
 export async function readStaged(doc: StagedDocument): Promise<Buffer> {
-  return readFile(path.resolve(process.cwd(), doc.stagedPath));
+  const data = await readFile(path.resolve(process.cwd(), doc.stagedPath));
+  if (createHash("sha256").update(data).digest("hex") !== doc.sha256)
+    throw new Error(`Staged ${doc.kind} file does not match its recorded SHA-256 hash`);
+  return data;
 }

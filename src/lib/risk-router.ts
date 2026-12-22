@@ -7,13 +7,14 @@
  *
  * Rules are evaluated in order of severity:
  *   1. Sanctions hit OR any flagged transaction OR aml_hit_count > 0 → HUMAN_IN_THE_LOOP (HIGH)
- *   2. Any discrepancy, face match ≤ 95%, or failed liveness       → EDD_QUEUE        (MEDIUM)
+ *   2. Any discrepancy, face match ≤ 95%, failed liveness, or a
+ *      pre-screen hit the agent did not flag                         → EDD_QUEUE        (MEDIUM)
  *   3. Face match > 95% AND aml_hit_count == 0                       → ACTIVE           (LOW)
  *
  * Rule 3 also requires "no discrepancies", which rule 2 already excludes, so a
  * misspelled name can never be auto-approved.
  */
-import type { AccountState, RiskLevel, ScreeningResult } from "./types";
+import type { AccountState, AgentResult, RiskLevel, ScreeningResult } from "./types";
 
 export const FACE_MATCH_AUTO_APPROVE_THRESHOLD = 95;
 
@@ -24,7 +25,7 @@ export interface RoutingDecision {
   reasons: string[];
 }
 
-export function routeRisk(r: ScreeningResult): RoutingDecision {
+export function routeRisk(r: AgentResult & Partial<ScreeningResult>): RoutingDecision {
   const high: string[] = [];
   if (r.sanctions_hits.length > 0)
     high.push(`${r.sanctions_hits.length} sanctions/PEP list match(es): ${r.sanctions_hits.map((s) => s.list).join(", ")}`);
@@ -46,12 +47,13 @@ export function routeRisk(r: ScreeningResult): RoutingDecision {
   if (r.biometric.face_match_score <= FACE_MATCH_AUTO_APPROVE_THRESHOLD)
     medium.push(`Face match ${r.biometric.face_match_score.toFixed(1)}% is not above the ${FACE_MATCH_AUTO_APPROVE_THRESHOLD}% auto-approve threshold`);
   if (!r.biometric.liveness_passed) medium.push("Liveness check did not pass");
+  for (const u of r.unresolved_prescreen ?? []) medium.push(`${u.txn_id} matched the pre-screen (${u.category}) but the agent did not flag it. ${u.reason}`);
 
   if (medium.length) {
     return {
       state: "EDD_QUEUE",
       riskLevel: "MEDIUM",
-      rule: "R2: minor discrepancy, no AML hits → EDD_QUEUE",
+      rule: "R2: discrepancy, weak identity match or unflagged pre-screen hit → EDD_QUEUE",
       reasons: medium,
     };
   }

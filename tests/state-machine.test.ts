@@ -1,14 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createMockAgent } from "../src/lib/agent/mock-agent";
+import { buildScreeningPrompt } from "../src/lib/agent/prompts";
 import { parseTransactionsCsv, preScreenTransactions } from "../src/lib/agent/tools";
 import { buildSampleDocuments, buildTransactionsCsv, randomCustomer } from "../src/lib/mock-documents";
 import { routeRisk } from "../src/lib/risk-router";
 import { checkTransition, canTransition } from "../src/lib/state-machine";
 import { validateDocument } from "../src/lib/storage";
-import { ScreeningResultSchema, type ScreeningResult } from "../src/lib/types";
+import { ScreeningResultSchema, type AgentResult } from "../src/lib/types";
 
-const base: ScreeningResult = {
+const base: AgentResult = {
   confidence_score: 95,
   aml_hit_count: 0,
   audit_summary: "ok",
@@ -114,3 +115,10 @@ for (const scenario of ["LOW", "MEDIUM", "HIGH"] as const) {
     assert.equal(routeRisk(result).state, expected);
   });
 }
+
+test("LLM prompt carries only the declared profile, even when given a whole database row", () => {
+  const row = { ...randomCustomer(), id: "db-id", documents: { passport: { stagedPath: "/secret/path" } }, aiAuditTrail: [{ message: "internal" }] };
+  const prompt = buildScreeningPrompt({ profile: row, ocr: base.ocr, biometric: base.biometric, candidates: [], transactionsCsv: "date,amount" });
+  assert.match(prompt, new RegExp(row.customerName));
+  assert.doesNotMatch(prompt, /db-id|secret|internal/);
+});
