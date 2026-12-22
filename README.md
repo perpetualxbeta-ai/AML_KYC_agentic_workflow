@@ -72,25 +72,41 @@ R2 is checked before R3, so a misspelled name on a utility bill can never be aut
 
 ### Comparing models
 
-Estimated tokens per customer screened, averaged over 30 synthetic customers with [ai-model-benchmarker](https://github.com/perpetualxbeta-ai/ai-model-benchmarker) (22 December 2026):
+Tokens per customer screened, from [ai-model-benchmarker](https://github.com/perpetualxbeta-ai/ai-model-benchmarker). All customers are synthetic.
+
+**Measured** on 22 December 2026, one run of 15 customers per model:
+
+| Model | Completed | Input | Output | Total | List cost per 1,000 customers | Mean time per customer |
+|---|---|---|---|---|---|---|
+| Gemini 3.8 Flash | 13 of 15 | 1,788 | 1,844 | 3,632 | $8.26 | 45 s |
+| Llama 3.2 3B (local, MacBook Air) | 15 of 15 | 1,574 | 774 | 2,348 | $0 | 78 s |
+
+- "Completed" means the model replied, not that the reply was correct.
+- About 79% of Gemini's output (1,452 tokens) was hidden reasoning, which is billed as output.
+- Two Gemini requests failed with provider errors (a rate limit and service unavailable) and are left out of the averages.
+- Gemini 3.8 Flash doubles in price on 1 January 2027, to about $16.51 per 1,000 customers.
+
+**Estimated offline**, not run live, averaged over 30 customers:
 
 | Model | Input | Output | Total | List cost per 1,000 customers |
 |---|---|---|---|---|
 | Gemini 3.1 Pro | 1,790 | 268 | 2,058 | $6.79 |
 | Claude Sonnet 4.5 | 1,604 | 248 | 1,853 | $8.54 |
-| Gemini 3.8 Flash | 1,790 | 268 | 2,058 | $2.35 |
 | Llama 3.3 70B | 1,545 | 240 | 1,785 | $0.23 |
 | Llama 3.2 3B (OpenRouter) | 1,545 | 240 | 1,785 | $0.16 |
-| Llama 3.2 3B (local) | 1,545 | 240 | 1,785 | $0 |
 
-These are offline estimates, not live measurements, and they say nothing about screening quality:
+- **Real output and cost are probably much higher.** The same method estimated 268 output tokens for Gemini 3.8 Flash and 240 for Llama 3.2 3B, against 1,844 and 774 measured. Input was within 2% for both.
+- Output is counted on one sample answer per customer and leaves out reasoning tokens. Gemini and Claude counts use proxy tokenizers, and Claude's is the roughest.
 
-- Llama counts use its exact vocabulary. Gemini counts use Gemma 3's tokenizer as a close proxy, and Claude counts use the Claude 2 tokenizer as a rough one.
-- Output is counted on the same sample answer for every model. Hidden reasoning tokens are left out; each 1,000 per customer would add $12 per 1,000 customers on Gemini 3.1 Pro, or $3.75 on Gemini 3.8 Flash.
-- Prices are from the benchmarker's `config/models.yaml`, dated 1 November 2026. Gemini 3.8 Flash doubles in price on 1 January 2027, to about $4.69 per 1,000 customers.
-- The app's default live model, `gemini-2.5-flash`, is not in the benchmarker's model list.
+Neither table measures how accurately a model screens customers. Prices are from the benchmarker's `config/models.yaml`, dated 1 November 2026. The app's default live model, `gemini-2.5-flash`, is not in the benchmarker's model list.
 
-To reproduce the table, follow [Offline token estimate](https://github.com/perpetualxbeta-ai/ai-model-benchmarker#offline-token-estimate) in the benchmarker's README.
+To repeat the measured run on the free tier and a local model, run this in the benchmarker:
+
+```bash
+python benchmarker.py --free-only --tiers mid lightweight --queries queries.kyc.json --limit 5 --max-tokens 8192 --sequential
+```
+
+To reproduce the estimates, follow [Offline token estimate](https://github.com/perpetualxbeta-ai/ai-model-benchmarker#offline-token-estimate) in the benchmarker's README.
 
 `scripts/export-benchmark-queries.ts` exports the agent's real prompts for 30 synthetic customers as a queries file for [ai-model-benchmarker](https://github.com/perpetualxbeta-ai/ai-model-benchmarker):
 
