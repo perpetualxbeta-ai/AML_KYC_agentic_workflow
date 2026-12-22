@@ -24,7 +24,7 @@ npm run analyst:add -- AML-042 "J. Lim"   # prints an access code for approving 
 npm run dev                          # http://localhost:3000
 ```
 
-On the board, click **Simulate 5 customers**. Each request runs through ingestion and then the mock agent (about 2 seconds). It lands in *Active*, *EDD*, or *Human in the loop* at random. Open a red card to see the case file and record a decision. `npm run db:seed` fills the board from the CLI instead.
+On the board, click **Simulate 5 customers**. Each request runs through ingestion and then the mock agent (about 2 seconds). The mock agent picks a low, medium or high risk outcome at random, and the request lands in *Active*, *EDD* or *Human in the loop*. Expect fewer *Active* results than a third, because a customer with a pre-screen hit the agent did not flag goes to *EDD* instead. Open a red card to see the case file and record a decision. `npm run db:seed` fills the board from the CLI instead.
 
 `npm test` runs the unit tests for the state machine, router, pre-screen, file validation and the three mock-agent scenarios. `npm run test:integration` runs the pipeline and sign-in tests against a real Postgres; point `DATABASE_URL` at a throwaway database first, because they write rows.
 
@@ -66,9 +66,19 @@ R2 is checked before R3, so a misspelled name on a utility bill can never be aut
 
 ## Agent layer (`src/lib/agent/`)
 
-- **`mock-agent.ts`** (default): runs OCR, biometric and transaction steps on the real uploaded payload, waits about 2 seconds, then **randomly returns one of the three routing outcomes**. Its findings come from the customer's actual CSV rows, so the case file is realistic.
+- **`mock-agent.ts`** (default): runs OCR, biometric and transaction steps on the real uploaded payload, waits about 2 seconds, then **randomly picks a low, medium or high risk scenario**. The pipeline's pre-screen check still applies afterwards, so a low-risk scenario can end in `EDD_QUEUE`. Its findings come from the customer's actual CSV rows, so the case file is realistic.
 - **`genkit-agent.ts`**: Genkit `ai.generate()` against Gemini, with a strict system prompt (`prompts.ts`), a zod output schema and `temperature: 0`. Post-validation removes flags that cite txn_ids not in the CSV, and `aml_hit_count` is recomputed from the evidence.
 - **`tools.ts`**: CSV parsing, a rule-based pre-screen (tax havens, high-risk jurisdictions, crypto exchanges, structuring below 10k) that gives the LLM hints, and the mocked OCR and biometric vendor APIs.
+
+### Comparing models
+
+`scripts/export-benchmark-queries.ts` exports the agent's real prompts for 30 synthetic customers as a queries file for [ai-model-benchmarker](https://github.com/perpetualxbeta-ai/ai-model-benchmarker):
+
+```bash
+npx tsx scripts/export-benchmark-queries.ts queries.kyc.json
+```
+
+Pass a number after the filename to change the customers per risk level (default 10).
 
 ## Analyst case file (`/cases/[id]`)
 
