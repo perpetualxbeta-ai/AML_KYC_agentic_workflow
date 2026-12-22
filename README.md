@@ -64,6 +64,55 @@ The last R2 condition covers tax-haven, high-risk-jurisdiction and structuring h
 
 R2 is checked before R3, so a misspelled name on a utility bill can never be auto-approved, even with a 99% face match.
 
+## Design decisions
+
+### Why the router is deterministic
+
+The LLM reads messy evidence well, but its answers can vary between runs, and it reads text the customer wrote. So it reports findings, and `routeRisk()` decides what happens to the account.
+
+- **Decisions can be reproduced.** `routeRisk()` is a pure function: no LLM, database, clock or randomness. The same stored `screening_result` always gives the same state, rule and reasons, so a decision can be replayed for an auditor. This covers the routing only; the LLM's findings can still differ between runs, even at `temperature: 0`.
+- **The LLM cannot approve anyone.** The agent has no field for choosing a state. The pipeline also adds pre-screen hits the agent left out, so text injected into the CSV cannot hide a tax-haven, high-risk-jurisdiction or structuring hit.
+- **The decision is checked twice.** `checkTransition()` runs the router again on the result and refuses any target other than the one it selects.
+- **The rules can be tested exactly.** A face match of 95 goes to EDD because the rule is "above 95", and a unit test pins that down.
+
+The router is only as good as its evidence. If the LLM misses something the pre-screen does not cover, the router cannot know. It also ignores `confidence_score`, so a clean result with low confidence is still approved (F5 in the [test plan](docs/TEST_PLAN.md)).
+
+*Tests:* `router: …`, `routing guard only allows the router's chosen target` and `F8: …`.
+
+### Why the state machine uses row locks
+
+Several things can act on one request at once: two analysts, a double-clicked button, parallel uploads, or a retried screening run. Each one reads the state, checks it, then writes. Without a lock, two analysts could both read `EDD_QUEUE` and both pass the check. The second write would then replace the first decision and its audit entry.
+
+`SELECT … FOR UPDATE` makes them take turns:
+
+1. The first transaction locks the row, checks the state, and commits the new state with its audit event.
+2. The second waits, then reads the **updated** row. The state is no longer the one it expected, so it gets a 409 and writes nothing.
+
+- **Why check inside the lock?** A check made before the lock can be out of date by the time of the write. `stageDocuments()` once had this bug (F1): a second upload could replace the documents after screening had started. It now checks again under the lock.
+- **Why Postgres and not an in-memory lock?** The `inFlight` set in `pipeline.ts` only stops duplicate runs within one process. A row lock works across every server using the database.
+- **What does it cost?** Little. Only writers to the same request wait; other requests and ordinary reads carry on. No lock is held while the LLM runs.
+
+The lock protects the stored state, not the work before it. Two servers can still both run the agent on one request, which wastes a call and duplicates `AGENT_STEP` events (F4), but only one result is accepted.
+
+*Tests:* `F1: documents cannot change once screening has started` races two uploads ten times. Two analysts deciding at once (PIPE-09) is in the test plan but not yet in the test suite.
+
+### Why failures go to human review
+
+A failed screening means the risk is **unknown**, not low. The other options are worse:
+
+| Option | Problem |
+|---|---|
+| Approve | An outage, or a file crafted to break the agent, would become a way past the checks |
+| Reject | An applicant is turned down because of our fault, with no finding against them |
+| Send to `EDD_QUEUE` | EDD means the router found a specific medium-risk issue; here nothing was assessed |
+| Leave it in screening | The request is stuck and nobody is told |
+
+So any error while the agent runs moves the request to `HUMAN_IN_THE_LOOP`, marked `HIGH`, with the error in the audit trail. This includes LLM errors, empty or invalid output, a missing file, and a file that no longer matches its SHA-256 hash. The state machine refuses this move unless an error is recorded, and an analyst must sign in and write a justification to close the case.
+
+This does not cover a server crash or a database outage, because the move to human review needs both. The request then stays in `AI_AGENTIC_SCREENING` or `DYNAMIC_RISK_ROUTING`, unapproved, until someone calls `POST /api/requests/:id/screen`. Nothing raises an alert yet (F4).
+
+*Tests:* `a failing agent goes to a human`, `F2: a staged file altered on disk goes to a human`, `screening exit requires schema-valid agent output` and `F3: a request stranded in routing can be resumed`.
+
 ## Agent layer (`src/lib/agent/`)
 
 - **`mock-agent.ts`** (default): runs OCR, biometric and transaction steps on the real uploaded payload, waits about 2 seconds, then **randomly picks a low, medium or high risk scenario**. The pipeline's pre-screen check still applies afterwards, so a low-risk scenario can end in `EDD_QUEUE`. Its findings come from the customer's actual CSV rows, so the case file is realistic.
