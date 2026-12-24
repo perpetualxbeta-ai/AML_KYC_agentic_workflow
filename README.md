@@ -17,7 +17,7 @@ DATA_INGESTION ──► AI_AGENTIC_SCREENING ──► DYNAMIC_RISK_ROUTING ─
 
 ```bash
 cp .env.example .env
-docker compose up -d                 # Postgres 16 on :5432
+docker compose up -d postgres        # Postgres 16 on :5432
 npm install                          # also runs `prisma generate`
 npx prisma migrate deploy            # applies prisma/migrations
 npm run analyst:add -- AML-042 "J. Lim"   # prints an access code for approving cases
@@ -33,6 +33,34 @@ On the board, click **Simulate 5 customers**. Each request runs through ingestio
 ```bash
 AGENT_MODE=live GEMINI_API_KEY=... GEMINI_MODEL=gemini-2.5-flash npm run dev
 ```
+
+## Tracing (PoC)
+
+Tracing is optional and works in two places. Use either one, or both together.
+
+**Genkit Developer UI** at http://localhost:4000, with nothing else to set up:
+
+```bash
+npx genkit-cli start -- npm run dev
+```
+
+**Arize Phoenix** at http://localhost:6006, which keeps traces in a Docker volume:
+
+```bash
+docker compose up -d phoenix
+```
+
+Then uncomment `PHOENIX_COLLECTOR_URL` in `.env` and restart the app. Traces appear in Phoenix's `default` project. If Phoenix is down, the app runs normally and those traces are lost.
+
+| Span | Where | Attributes |
+|---|---|---|
+| `genkit.screen_applicant` | Live agent (Layer 1). The Gemini call is nested under it. | `requestId`, `model`, `prescreen_hit_count`, `aml_hit_count`, `hallucinated_txn_ids_stripped` |
+| `risk_router.evaluate` | Risk router (Layer 2), in live and mock mode | `requestId`, `routing_rule`, `target_state`, `face_match_score` |
+
+- The two spans are separate traces. Match them by `requestId`.
+- Mock mode makes no LLM call, so it only produces `risk_router.evaluate`, and only when `PHOENIX_COLLECTOR_URL` is set.
+- Without `PHOENIX_COLLECTOR_URL`, the Genkit UI also lists Next.js page requests. With it, they are filtered out of both UIs.
+- **Live traces contain the full prompt**, including the applicant's name, date of birth, address and transactions. Use synthetic data only. The `ai_audit_trail` column is still the audit record; traces are for debugging.
 
 ## State machine (`src/lib/state-machine.ts`)
 

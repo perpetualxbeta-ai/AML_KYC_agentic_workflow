@@ -1,6 +1,8 @@
 import type { CustomerProfile, AgentResult } from "../types";
 
 export interface AgentInput {
+  /** Correlates trace spans with the account request. */
+  requestId?: string;
   profile: CustomerProfile;
   passportPdf: Buffer;
   utilityBillJpeg: Buffer;
