@@ -5,6 +5,7 @@
  * atomically with the change.
  */
 import { randomUUID } from "node:crypto";
+import { trace } from "@opentelemetry/api";
 import type { AccountRequest, Prisma } from "@/generated/prisma/client";
 import { getScreeningAgent } from "./agent";
 import { findUnresolvedPreScreen } from "./agent/tools";
@@ -22,6 +23,7 @@ import {
   type DocumentKind,
   type DocumentMap,
   type RiskLevel,
+  type ScreeningResult,
 } from "./types";
 
 export class PipelineError extends Error {
@@ -182,9 +184,27 @@ const inFlight = new Set<string>();
 /** States `runScreening` can pick up, including after a crash part-way through. */
 export const RESUMABLE_STATES: AccountState[] = ["AI_AGENTIC_SCREENING", "DYNAMIC_RISK_ROUTING"];
 
+/** `routeRisk()` inside a trace span. Does nothing extra when tracing is off. */
+function tracedRouteRisk(requestId: string, result: ScreeningResult) {
+  return trace.getTracer("sentinel-kyc").startActiveSpan("risk_router.evaluate", { root: true }, (span) => {
+    try {
+      const decision = routeRisk(result);
+      span.setAttributes({
+        requestId,
+        routing_rule: decision.rule,
+        target_state: decision.state,
+        face_match_score: result.biometric.face_match_score,
+      });
+      return decision;
+    } finally {
+      span.end();
+    }
+  });
+}
+
 /** Apply the router to the stored result. Safe to repeat: the state machine refuses a second run. */
 async function completeRouting(id: string, stored: unknown) {
-  const decision = routeRisk(ScreeningResultSchema.parse(stored));
+  const decision = tracedRouteRisk(id, ScreeningResultSchema.parse(stored));
   await transition(id, decision.state, {
     expectedFrom: "DYNAMIC_RISK_ROUTING",
     actor: "router",
@@ -212,7 +232,7 @@ export async function runScreening(id: string) {
       );
       const transactionsCsv = csv.toString("utf8");
       const raw = await agent.run(
-        { profile: row, passportPdf, utilityBillJpeg, selfiePng, transactionsCsv },
+        { requestId: id, profile: row, passportPdf, utilityBillJpeg, selfiePng, transactionsCsv },
         (message, data) => appendAudit(id, [event({ actor: "agent", type: "AGENT_STEP", message, data })]),
       );
       result = ScreeningResultSchema.parse({ ...raw, unresolved_prescreen: findUnresolvedPreScreen(transactionsCsv, raw.flagged_transactions) });

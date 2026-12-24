@@ -9,5 +9,16 @@ services:
       - "5432:5432"
     volumes:
       - pgdata:/var/lib/postgresql/data
+  # Optional trace UI. See "Tracing (PoC)" in README.md.
+  phoenix:
+    image: arizephoenix/phoenix:latest
+    environment:
+      PHOENIX_WORKING_DIR: /mnt/data
+    ports:
+      - "6006:6006" # Web UI and OTLP over HTTP (/v1/traces)
+      - "4317:4317" # OTLP over gRPC
+    volumes:
+      - phoenixdata:/mnt/data
 volumes:
   pgdata:
+  phoenixdata:

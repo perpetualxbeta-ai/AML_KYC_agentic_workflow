@@ -9,6 +9,7 @@
  * on hallucinated evidence.
  */
 import { genkit, z } from "genkit";
+import { runInNewSpan } from "genkit/tracing";
 import { googleAI } from "@genkit-ai/google-genai";
 import type { AgentResult } from "../types";
 import { buildScreeningPrompt, SCREENING_SYSTEM_PROMPT } from "./prompts";
@@ -57,7 +58,9 @@ export function createGenkitAgent(): ScreeningAgent {
   const modelName = process.env.GEMINI_MODEL || "gemini-2.5-flash";
   return {
     mode: "live",
-    async run(input: AgentInput, onStep: AgentStepReporter): Promise<AgentResult> {
+    // Genkit's own span helper, so the model call nests under this span in both trace UIs.
+    run: (input: AgentInput, onStep: AgentStepReporter) => runInNewSpan({ metadata: { name: "genkit.screen_applicant" } }, async (_meta, span): Promise<AgentResult> => {
+      span.setAttributes({ requestId: input.requestId ?? "unknown", model: modelName });
       const started = Date.now();
       const ai = getAi();
 
@@ -69,6 +72,7 @@ export function createGenkitAgent(): ScreeningAgent {
 
       const txns = parseTransactionsCsv(input.transactionsCsv);
       const candidates = preScreenTransactions(txns);
+      span.setAttribute("prescreen_hit_count", candidates.length);
       await onStep(`Parsed ${txns.length} transactions; ${candidates.length} pre-screen candidates`, {
         candidates: candidates.map((c) => c.txn.txn_id),
       });
@@ -98,6 +102,7 @@ export function createGenkitAgent(): ScreeningAgent {
       if (dropped.length) reasoning.push(`Post-validation discarded ${dropped.length} flag(s) that referenced unknown txn_ids: ${dropped.map((d) => d.txn_id).join(", ")}.`);
 
       const amlHits = output.sanctions_hits.length + flagged.filter((f) => f.severity !== "low").length;
+      span.setAttributes({ aml_hit_count: amlHits, hallucinated_txn_ids_stripped: dropped.length });
       if (amlHits !== output.aml_hit_count) reasoning.push(`aml_hit_count recomputed deterministically: LLM reported ${output.aml_hit_count}, evidence supports ${amlHits}.`);
 
       const result: AgentResult = {
@@ -114,6 +119,6 @@ export function createGenkitAgent(): ScreeningAgent {
       };
       await onStep("Agent emitted structured screening result", { confidence_score: result.confidence_score, aml_hit_count: result.aml_hit_count });
       return result;
-    },
+    }),
   };
 }
