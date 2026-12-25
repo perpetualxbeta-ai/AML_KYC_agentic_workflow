@@ -8,11 +8,15 @@
  * Rules are evaluated in order of severity:
  *   1. Sanctions hit OR any flagged transaction OR aml_hit_count > 0 → HUMAN_IN_THE_LOOP (HIGH)
  *   2. Any discrepancy, face match ≤ 95%, failed liveness, or a
- *      pre-screen hit the agent did not flag                         → EDD_QUEUE        (MEDIUM)
+ *      pre-screen hit the agent did not flag, or a judge objection  → EDD_QUEUE        (MEDIUM)
+ *   J. The judge was required but gave no usable verdict             → HUMAN_IN_THE_LOOP (HIGH)
  *   3. Face match > 95% AND aml_hit_count == 0                       → ACTIVE           (LOW)
  *
  * Rule 3 also requires "no discrepancies", which rule 2 already excludes, so a
  * misspelled name can never be auto-approved.
+ *
+ * The LLM judge can only move a case away from ACTIVE, and only when its review
+ * is marked `enforced`. In shadow mode this function ignores it.
  */
 import type { AccountState, AgentResult, RiskLevel, ScreeningResult } from "./types";
 
@@ -48,13 +52,24 @@ export function routeRisk(r: AgentResult & Partial<ScreeningResult>): RoutingDec
     medium.push(`Face match ${r.biometric.face_match_score.toFixed(1)}% is not above the ${FACE_MATCH_AUTO_APPROVE_THRESHOLD}% auto-approve threshold`);
   if (!r.biometric.liveness_passed) medium.push("Liveness check did not pass");
   for (const u of r.unresolved_prescreen ?? []) medium.push(`${u.txn_id} matched the pre-screen (${u.category}) but the agent did not flag it. ${u.reason}`);
+  const judge = r.judge?.enforced ? r.judge : undefined;
+  for (const o of judge?.objections ?? []) medium.push(`Judge objection, ${o.check.replaceAll("_", " ")} (${o.citations.join(", ")}): ${o.explanation}`);
 
   if (medium.length) {
     return {
       state: "EDD_QUEUE",
       riskLevel: "MEDIUM",
-      rule: "R2: discrepancy, weak identity match or unflagged pre-screen hit → EDD_QUEUE",
+      rule: "R2: discrepancy, weak identity match, unflagged pre-screen hit or judge objection → EDD_QUEUE",
       reasons: medium,
+    };
+  }
+
+  if (judge?.status === "unavailable") {
+    return {
+      state: "HUMAN_IN_THE_LOOP",
+      riskLevel: "HIGH",
+      rule: "RJ: required judge review did not complete → HUMAN_IN_THE_LOOP",
+      reasons: [`The second review gave no usable verdict: ${judge.error ?? "unknown error"}`],
     };
   }
 

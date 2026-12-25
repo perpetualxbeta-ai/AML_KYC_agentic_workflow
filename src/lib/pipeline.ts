@@ -8,7 +8,8 @@ import { randomUUID } from "node:crypto";
 import { trace } from "@opentelemetry/api";
 import type { AccountRequest, Prisma } from "@/generated/prisma/client";
 import { getScreeningAgent } from "./agent";
-import { findUnresolvedPreScreen } from "./agent/tools";
+import { getJudge, getJudgeMode, runJudge } from "./agent/judge";
+import { findIdentityMismatches, findUnresolvedPreScreen } from "./agent/tools";
 import { prisma } from "./db";
 import { buildSampleDocuments } from "./mock-documents";
 import { routeRisk } from "./risk-router";
@@ -22,6 +23,7 @@ import {
   type CustomerProfile,
   type DocumentKind,
   type DocumentMap,
+  type JudgeReview,
   type RiskLevel,
   type ScreeningResult,
 } from "./types";
@@ -214,6 +216,15 @@ async function completeRouting(id: string, stored: unknown) {
   });
 }
 
+function judgeEvent(j: JudgeReview): AuditEvent {
+  const outcome = {
+    pass: "no objections",
+    objection: `${j.objections.length} objection(s): ${j.objections.map((o) => o.check.replaceAll("_", " ")).join(", ")}`,
+    unavailable: `no usable verdict (${j.error})`,
+  }[j.status];
+  return event({ actor: "judge", type: "JUDGE_REVIEW", message: `Second review: ${outcome}${j.enforced ? "" : ". Shadow mode, so routing is not affected"}`, data: { ...j } });
+}
+
 export async function runScreening(id: string) {
   if (inFlight.has(id)) return;
   inFlight.add(id);
@@ -223,8 +234,9 @@ export async function runScreening(id: string) {
     if (!row || row.state !== "AI_AGENTIC_SCREENING") return;
     const docs = row.documents as DocumentMap;
 
-    let result;
+    let result: ScreeningResult;
     try {
+      const judgeMode = getJudgeMode();
       const agent = await getScreeningAgent();
       await appendAudit(id, [event({ actor: "agent", type: "AGENT_STEP", message: `Screening agent started (${agent.mode} mode)` })]);
       const [passportPdf, utilityBillJpeg, selfiePng, csv] = await Promise.all(
@@ -235,7 +247,19 @@ export async function runScreening(id: string) {
         { requestId: id, profile: row, passportPdf, utilityBillJpeg, selfiePng, transactionsCsv },
         (message, data) => appendAudit(id, [event({ actor: "agent", type: "AGENT_STEP", message, data })]),
       );
-      result = ScreeningResultSchema.parse({ ...raw, unresolved_prescreen: findUnresolvedPreScreen(transactionsCsv, raw.flagged_transactions) });
+      result = ScreeningResultSchema.parse({
+        ...raw,
+        discrepancies: [...raw.discrepancies, ...findIdentityMismatches(row, raw)],
+        unresolved_prescreen: findUnresolvedPreScreen(transactionsCsv, raw.flagged_transactions),
+        judge: undefined,
+      });
+
+      // Second review, only for cases that would otherwise be approved without a human.
+      if (judgeMode !== "off" && routeRisk(result).state === "ACTIVE") {
+        const judge = getJudge();
+        await appendAudit(id, [event({ actor: "judge", type: "JUDGE_REVIEW", message: `Second review started (${judge.model}, ${judgeMode} mode)` })]);
+        result.judge = await runJudge(judge, { requestId: id, profile: row, result, transactionsCsv }, judgeMode === "enforce");
+      }
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       // Fail-safe: never auto-approve on agent failure.
@@ -255,6 +279,7 @@ export async function runScreening(id: string) {
       actor: "agent",
       reason: `structured output received (confidence ${result.confidence_score}, AML hits ${result.aml_hit_count})`,
       ctx: { screeningResult: result },
+      events: result.judge ? [judgeEvent(result.judge)] : [],
       data: { screeningResult: json(result) },
     });
 
