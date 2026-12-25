@@ -4,7 +4,7 @@ import Link from "next/link";
 import { useState } from "react";
 import {
   AlertTriangle, ArrowLeft, Bot, CheckCircle2, ChevronRight, FileText, Fingerprint, Loader2, RefreshCw,
-  ScanFace, ShieldAlert, ShieldCheck, Sparkles,
+  Scale, ScanFace, ShieldAlert, ShieldCheck, Sparkles,
 } from "lucide-react";
 import { RiskBadge, SeverityBadge, StateBadge } from "@/components/badges";
 import { AuditTrail } from "@/components/case-file/audit-trail";
@@ -129,6 +129,7 @@ export function CaseFile({ request: r, transactions, analystName }: { request: A
                 </CardContent>
               </Card>
 
+              {sr.judge && <JudgeCard judge={sr.judge} />}
               <TransactionsCard flagged={sr.flagged_transactions} unresolved={sr.unresolved_prescreen ?? []} all={transactions} />
               <IdentityCard request={r} />
             </>
@@ -194,7 +195,7 @@ function PipelinePath({ request: r }: { request: AccountRequestDTO }) {
 }
 
 function AgentWorking({ request: r }: { request: AccountRequestDTO }) {
-  const steps = r.aiAuditTrail.filter((e) => e.type === "AGENT_STEP");
+  const steps = r.aiAuditTrail.filter((e) => e.type === "AGENT_STEP" || e.type === "JUDGE_REVIEW");
   const stale = Date.now() - new Date(r.updatedAt).getTime() > 60_000;
   const [retrying, setRetrying] = useState(false);
   return (
@@ -222,6 +223,48 @@ function AgentWorking({ request: r }: { request: AccountRequestDTO }) {
 }
 
 type Screening = NonNullable<AccountRequestDTO["screeningResult"]>;
+
+const CHECK_LABELS: Record<NonNullable<Screening["judge"]>["objections"][number]["check"], string> = {
+  missed_activity: "Missed activity",
+  unsound_dismissal: "Unsound dismissal",
+  unsupported_summary: "Unsupported summary",
+  embedded_instructions: "Embedded instructions",
+};
+
+function JudgeCard({ judge: j }: { judge: NonNullable<Screening["judge"]> }) {
+  return (
+    <Card>
+      <CardHeader className="flex-row items-start justify-between space-y-0">
+        <div className="space-y-1">
+          <CardTitle className="flex items-center gap-2"><Scale className="h-4 w-4" /> Second review</CardTitle>
+          <CardDescription>{j.model} checked the agent&apos;s work before auto-approval{j.enforced ? "" : ". Shadow mode: this did not affect routing"}</CardDescription>
+        </div>
+        <Badge variant={j.enforced ? "secondary" : "outline"}>{j.enforced ? "Enforced" : "Shadow"}</Badge>
+      </CardHeader>
+      <CardContent className="space-y-2">
+        {j.status === "pass" && (
+          <p className="flex items-center gap-2 rounded-md bg-emerald-50 p-3 text-xs text-emerald-800 dark:bg-emerald-950/40 dark:text-emerald-300">
+            <ShieldCheck className="h-4 w-4 shrink-0" /> No objections.
+          </p>
+        )}
+        {j.status === "unavailable" && (
+          <p className="flex items-center gap-2 rounded-md bg-amber-50 p-3 text-xs text-amber-900 dark:bg-amber-950/40 dark:text-amber-200">
+            <AlertTriangle className="h-4 w-4 shrink-0" /> No usable verdict: {j.error}
+          </p>
+        )}
+        {j.objections.map((o, i) => (
+          <div key={i} className="rounded-md border border-l-4 border-l-amber-400 p-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-semibold">{CHECK_LABELS[o.check]}</span>
+              {o.citations.map((c) => <Badge key={c} variant="outline" className="font-mono">{c}</Badge>)}
+            </div>
+            <p className="mt-1.5 text-xs leading-relaxed text-muted-foreground">{o.explanation}</p>
+          </div>
+        ))}
+      </CardContent>
+    </Card>
+  );
+}
 
 function TransactionsCard({ flagged, unresolved, all }: { flagged: Screening["flagged_transactions"]; unresolved: Screening["unresolved_prescreen"]; all: Transaction[] }) {
   const [showAll, setShowAll] = useState(false);

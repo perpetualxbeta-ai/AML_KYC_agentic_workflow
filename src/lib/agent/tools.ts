@@ -3,7 +3,7 @@
  * parser and rule-based pre-screen are real and feed the LLM as context.
  */
 import Papa from "papaparse";
-import type { CustomerProfile, Transaction } from "../types";
+import type { AgentResult, CustomerProfile, Transaction } from "../types";
 
 // ---------------------------------------------------------------------------
 // Reference lists (illustrative, not exhaustive)
@@ -64,6 +64,8 @@ export interface PreScreenCandidate {
   reason: string;
 }
 
+const STRUCTURING_WINDOW_MS = 7 * 86_400_000;
+
 /** Cheap deterministic pre-screen: surfaces candidates for the LLM, never decides on its own. */
 export function preScreenTransactions(txns: Transaction[]): PreScreenCandidate[] {
   const out: PreScreenCandidate[] = [];
@@ -77,12 +79,15 @@ export function preScreenTransactions(txns: Transaction[]): PreScreenCandidate[]
       out.push({ txn: t, category: "Crypto exchange", reason: `Movement involving a virtual-asset service provider (${t.counterparty}).` });
     }
   }
-  // Structuring: several outgoing transfers just under 10,000
-  const nearThreshold = txns.filter((t) => t.direction === "OUT" && t.amount >= 9000 && t.amount < 10000);
-  if (nearThreshold.length >= 2) {
-    for (const t of nearThreshold) {
+  // Structuring: several transfers in the same direction just under 10,000. Incoming ones must also
+  // fall within a week of each other, so that a monthly salary of 9,500 is not a hit.
+  const near = (direction: Transaction["direction"]) => txns.filter((t) => t.direction === direction && t.amount >= 9000 && t.amount < 10000);
+  const nearIn = near("IN").filter((t, _, all) => all.some((o) => o !== t && !(Math.abs(Date.parse(o.date) - Date.parse(t.date)) > STRUCTURING_WINDOW_MS)));
+  for (const [label, group] of [["outgoing", near("OUT")], ["incoming", nearIn]] as const) {
+    if (group.length < 2) continue;
+    for (const t of group) {
       if (!out.some((c) => c.txn.txn_id === t.txn_id))
-        out.push({ txn: t, category: "Possible structuring", reason: `One of ${nearThreshold.length} outgoing transfers just below the 10,000 reporting threshold.` });
+        out.push({ txn: t, category: "Possible structuring", reason: `One of ${group.length} ${label} transfers just below the 10,000 reporting threshold.` });
     }
   }
   return out;
@@ -149,3 +154,21 @@ export function mockBiometricMatch(range: [number, number] = [96, 99.6]) {
 
 export const normalizeName = (s: string) =>
   s.normalize("NFD").replace(/[̀-ͯ]/g, "").replace(/[^a-z ]/gi, "").replace(/\s+/g, " ").trim().toUpperCase();
+
+/** Word order and hyphens differ between passports and forms, so neither counts as a mismatch. */
+const nameKey = (s: string) => normalizeName(s.replace(/-/g, " ")).split(" ").sort().join(" ") || s.trim();
+
+/**
+ * Compares the declared name and date of birth with the passport, without the LLM.
+ * Fields the agent already reported are skipped. Nationality is not compared,
+ * because the two sources can write it differently ("Singapore" and "SGP").
+ */
+export function findIdentityMismatches(profile: CustomerProfile, { ocr, discrepancies }: Pick<AgentResult, "ocr" | "discrepancies">): AgentResult["discrepancies"] {
+  const reported = (field: RegExp) => discrepancies.some((d) => field.test(d.field) && /passport|ocr/i.test(d.source));
+  const out: AgentResult["discrepancies"] = [];
+  const add = (field: string, declared: string, observed: string, label: string) =>
+    out.push({ field, declared, observed, source: "Passport (OCR), automatic check", severity: "major", explanation: `Declared ${label} does not match the passport, and the agent did not report it.` });
+  if (nameKey(profile.customerName) !== nameKey(ocr.full_name) && !reported(/name/i)) add("full_name", profile.customerName, ocr.full_name, "name");
+  if (profile.dateOfBirth.trim() !== ocr.date_of_birth.trim() && !reported(/birth|dob/i)) add("date_of_birth", profile.dateOfBirth, ocr.date_of_birth, "date of birth");
+  return out;
+}

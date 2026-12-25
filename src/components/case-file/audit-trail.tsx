@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowRight, Bot, Download, FileUp, Gavel, Route, ShieldAlert, User, Workflow } from "lucide-react";
+import { ArrowRight, Bot, Download, FileUp, Gavel, Route, Scale, ShieldAlert, User, Workflow } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import type { AuditEvent } from "@/lib/types";
@@ -11,6 +11,7 @@ const ICONS: Record<AuditEvent["type"], React.ComponentType<{ className?: string
   DOCUMENT_STAGED: FileUp,
   STATE_TRANSITION: Workflow,
   AGENT_STEP: Bot,
+  JUDGE_REVIEW: Scale,
   ROUTING_DECISION: Route,
   ANALYST_DECISION: Gavel,
   ESCALATION: ShieldAlert,
@@ -20,6 +21,7 @@ const ICONS: Record<AuditEvent["type"], React.ComponentType<{ className?: string
 const TONE: Partial<Record<AuditEvent["type"], string>> = {
   STATE_TRANSITION: "bg-slate-800 text-white dark:bg-slate-200 dark:text-slate-900",
   AGENT_STEP: "bg-violet-100 text-violet-700 dark:bg-violet-950 dark:text-violet-300",
+  JUDGE_REVIEW: "bg-indigo-100 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-300",
   ROUTING_DECISION: "bg-sky-100 text-sky-700 dark:bg-sky-950 dark:text-sky-300",
   ANALYST_DECISION: "bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300",
   ESCALATION: "bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300",

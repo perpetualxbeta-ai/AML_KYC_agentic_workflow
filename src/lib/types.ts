@@ -85,6 +85,22 @@ export interface Transaction {
 
 export const SeveritySchema = z.enum(["low", "medium", "high"]);
 
+/** The questions the LLM judge answers. See `agent/judge.ts`. */
+export const JUDGE_CHECKS = ["missed_activity", "unsound_dismissal", "unsupported_summary", "embedded_instructions"] as const;
+
+export const JudgeReviewSchema = z.object({
+  /** "unavailable" means no usable verdict, which is not the same as a pass. */
+  status: z.enum(["pass", "objection", "unavailable"]),
+  /** Stored with the result so that routing can be replayed without knowing the server's settings. */
+  enforced: z.boolean(),
+  model: z.string(),
+  duration_ms: z.number(),
+  objections: z.array(z.object({ check: z.enum(JUDGE_CHECKS), citations: z.array(z.string()).min(1), explanation: z.string() })),
+  discarded_objections: z.number().int().min(0),
+  error: z.string().optional(),
+});
+export type JudgeReview = z.infer<typeof JudgeReviewSchema>;
+
 export const ScreeningResultSchema = z.object({
   confidence_score: z.number().min(0).max(100),
   aml_hit_count: z.number().int().min(0),
@@ -136,6 +152,8 @@ export const ScreeningResultSchema = z.object({
   unresolved_prescreen: z
     .array(z.object({ txn_id: z.string(), category: z.string(), reason: z.string() }))
     .default([]),
+  /** Second review of would-be auto-approvals. Filled in by the pipeline, never by the agent. */
+  judge: JudgeReviewSchema.optional(),
   reasoning: z.array(z.string()).min(1),
   agent: z.object({
     mode: z.enum(["mock", "live"]),
@@ -144,8 +162,8 @@ export const ScreeningResultSchema = z.object({
   }),
 });
 export type ScreeningResult = z.infer<typeof ScreeningResultSchema>;
-/** What an agent returns: everything except the field the pipeline fills in. */
-export type AgentResult = Omit<ScreeningResult, "unresolved_prescreen">;
+/** What an agent returns: everything except the fields the pipeline fills in. */
+export type AgentResult = Omit<ScreeningResult, "unresolved_prescreen" | "judge">;
 
 // ---------------------------------------------------------------------------
 // Audit trail
@@ -156,6 +174,7 @@ export type AuditEventType =
   | "DOCUMENT_STAGED"
   | "STATE_TRANSITION"
   | "AGENT_STEP"
+  | "JUDGE_REVIEW"
   | "ROUTING_DECISION"
   | "ANALYST_DECISION"
   | "ESCALATION"
@@ -164,7 +183,7 @@ export type AuditEventType =
 export interface AuditEvent {
   id: string;
   timestamp: string;
-  actor: string; // "system" | "agent" | "router" | "analyst:<name>"
+  actor: string; // "system" | "agent" | "judge" | "router" | "analyst:<name>"
   type: AuditEventType;
   message: string;
   from?: AccountState;

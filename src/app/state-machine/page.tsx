@@ -22,7 +22,8 @@ export default function StateMachinePage() {
         </CardHeader>
         <CardContent className="space-y-1.5 font-mono text-xs">
           <p><span className="text-red-600">R1</span> sanctions_hits &gt; 0 OR flagged_transactions &gt; 0 OR aml_hit_count &gt; 0 → HUMAN_IN_THE_LOOP (HIGH)</p>
-          <p><span className="text-amber-600">R2</span> discrepancies &gt; 0 OR face_match ≤ {FACE_MATCH_AUTO_APPROVE_THRESHOLD}% OR liveness failed → EDD_QUEUE (MEDIUM)</p>
+          <p><span className="text-amber-600">R2</span> discrepancies &gt; 0 OR face_match ≤ {FACE_MATCH_AUTO_APPROVE_THRESHOLD}% OR liveness failed OR unflagged pre-screen hit OR enforced judge objection → EDD_QUEUE (MEDIUM)</p>
+          <p><span className="text-red-600">RJ</span> enforced judge review gave no usable verdict → HUMAN_IN_THE_LOOP (HIGH)</p>
           <p><span className="text-emerald-600">R3</span> face_match &gt; {FACE_MATCH_AUTO_APPROVE_THRESHOLD}% AND aml_hit_count == 0 → ACTIVE (LOW, auto-approve)</p>
           <p className="pt-1 text-muted-foreground">Fail-safe: agent error in AI_AGENTIC_SCREENING → HUMAN_IN_THE_LOOP</p>
         </CardContent>

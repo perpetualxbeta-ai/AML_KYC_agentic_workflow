@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { after, test } from "node:test";
 import type { ScreeningAgent } from "../../src/lib/agent";
-import type { DocumentMap, AgentResult } from "../../src/lib/types";
+import type { AuditEvent, DocumentMap, AgentResult, ScreeningResult } from "../../src/lib/types";
 
 process.env.STAGING_DIR = mkdtempSync(path.join(tmpdir(), "kyc-staging-"));
 process.env.ROUTING_PAUSE_MS = "0";
@@ -24,6 +24,7 @@ process.env.ANALYSTS = `AML-042|J. Lim|${sha256("test-code")}`;
 const load = async () => ({
   ...(await import("../../src/lib/pipeline")),
   ...(await import("../../src/lib/agent")),
+  ...(await import("../../src/lib/agent/judge")),
   ...(await import("../../src/lib/db")),
   ...(await import("../../src/lib/mock-documents")),
 });
@@ -136,6 +137,67 @@ test("a failing agent goes to a human", async () => {
   await r.stageDocuments(r.id, r.files());
   await r.runScreening(r.id);
   assert.equal((await r.read()).state, "HUMAN_IN_THE_LOOP");
+});
+
+const CRYPTO = "T2,2026-01-02,USDT purchase,Kraken,US,48000,SGD,OUT\n";
+for (const [mode, state] of [["off", "ACTIVE"], ["shadow", "ACTIVE"], ["enforce", "EDD_QUEUE"]] as const) {
+  test(`judge ${mode}: an objection to a would-be approval ends in ${state}`, async () => {
+    process.env.JUDGE_MODE = mode;
+    try {
+      const r = await newRequest(CLEAN_CSV + CRYPTO);
+      r.setScreeningAgent(agentReturning(clean));
+      await r.stageDocuments(r.id, r.files());
+      await r.runScreening(r.id);
+      const row = await r.read();
+      assert.equal(row.state, state);
+      assert.equal((row.screeningResult as unknown as ScreeningResult).judge?.status, mode === "off" ? undefined : "objection");
+      assert.equal((row.aiAuditTrail as unknown as AuditEvent[]).filter((e) => e.type === "JUDGE_REVIEW").length, mode === "off" ? 0 : 2);
+    } finally {
+      delete process.env.JUDGE_MODE;
+    }
+  });
+}
+
+test("judge enforce: an outage goes to a human and keeps the agent's findings", async () => {
+  process.env.JUDGE_MODE = "enforce";
+  const r = await newRequest();
+  try {
+    r.setScreeningAgent(agentReturning(clean));
+    r.setJudge({ model: "stub", review: async () => { throw new Error("judge down"); } });
+    await r.stageDocuments(r.id, r.files());
+    await r.runScreening(r.id);
+    const row = await r.read();
+    assert.equal(row.state, "HUMAN_IN_THE_LOOP");
+    assert.equal((row.screeningResult as unknown as ScreeningResult).audit_summary, clean.audit_summary);
+  } finally {
+    r.setJudge(null);
+    delete process.env.JUDGE_MODE;
+  }
+});
+
+test("judge: not called when the case already needs a human", async () => {
+  process.env.JUDGE_MODE = "enforce";
+  const r = await newRequest();
+  let calls = 0;
+  try {
+    r.setScreeningAgent(agentReturning({ ...clean, aml_hit_count: 1 }));
+    r.setJudge({ model: "stub", review: async () => { calls++; throw new Error("unexpected"); } });
+    await r.stageDocuments(r.id, r.files());
+    await r.runScreening(r.id);
+    assert.equal((await r.read()).state, "HUMAN_IN_THE_LOOP");
+    assert.equal(calls, 0);
+  } finally {
+    r.setJudge(null);
+    delete process.env.JUDGE_MODE;
+  }
+});
+
+test("a passport mismatch the agent missed cannot be auto-approved", async () => {
+  const r = await newRequest();
+  r.setScreeningAgent(agentReturning({ ...clean, ocr: { ...clean.ocr, date_of_birth: "1961-05-05" } }));
+  await r.stageDocuments(r.id, r.files());
+  await r.runScreening(r.id);
+  assert.equal((await r.read()).state, "EDD_QUEUE");
 });
 
 test("F7: decisions and escalations need a signed-in analyst", async () => {

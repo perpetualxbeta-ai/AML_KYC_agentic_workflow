@@ -55,10 +55,11 @@ Then uncomment `PHOENIX_COLLECTOR_URL` in `.env` and restart the app. Traces app
 | Span | Where | Attributes |
 |---|---|---|
 | `genkit.screen_applicant` | Live agent (Layer 1). The Gemini call is nested under it. | `requestId`, `model`, `prescreen_hit_count`, `aml_hit_count`, `hallucinated_txn_ids_stripped` |
+| `judge.review` | LLM judge, when `JUDGE_MODE` is not `off` | `requestId`, `model`, `enforced`, `judge_status`, `objection_count`, `discarded_objections` |
 | `risk_router.evaluate` | Risk router (Layer 2), in live and mock mode | `requestId`, `routing_rule`, `target_state`, `face_match_score` |
 
-- The two spans are separate traces. Match them by `requestId`.
-- Mock mode makes no LLM call, so it only produces `risk_router.evaluate`, and only when `PHOENIX_COLLECTOR_URL` is set.
+- The spans are separate traces. Match them by `requestId`.
+- Mock mode makes no LLM call, so it only produces `judge.review` and `risk_router.evaluate`, and only when `PHOENIX_COLLECTOR_URL` is set.
 - Without `PHOENIX_COLLECTOR_URL`, the Genkit UI also lists Next.js page requests. With it, they are filtered out of both UIs.
 - **Live traces contain the full prompt**, including the applicant's name, date of birth, address and transactions. Use synthetic data only. The `ai_audit_trail` column is still the audit record; traces are for debugging.
 
@@ -69,8 +70,8 @@ Then uncomment `PHOENIX_COLLECTOR_URL` in `.env` and restart the app. Traces app
 | `DATA_INGESTION` | Client initiates onboarding | Passport **PDF**, utility bill **JPEG**, selfie **PNG** and transactions **CSV** are all staged. Each is validated by extension, MIME type and magic bytes, then SHA-256 hashed. |
 | `AI_AGENTIC_SCREENING` | Complete payload | Agent output passes `ScreeningResultSchema` (zod), including `confidence_score`, `aml_hit_count` and `audit_summary`. On agent error it goes to HITL; failures are never auto-approved. |
 | `DYNAMIC_RISK_ROUTING` | Valid result persisted | The only allowed target is the one `routeRisk()` selects |
-| `EDD_QUEUE` | Discrepancy, weak identity match or unflagged pre-screen hit | Analyst decision plus justification of at least 20 chars, or escalation to HITL |
-| `HUMAN_IN_THE_LOOP` | Sanctions hit, flagged transaction, escalation, or agent failure | Analyst name plus justification of at least 20 chars. Moves to `ACTIVE` or `REJECTED`. |
+| `EDD_QUEUE` | Discrepancy, weak identity match, unflagged pre-screen hit or enforced judge objection | Analyst decision plus justification of at least 20 chars, or escalation to HITL |
+| `HUMAN_IN_THE_LOOP` | Sanctions hit, flagged transaction, escalation, agent failure, or a required judge review that failed | Analyst name plus justification of at least 20 chars. Moves to `ACTIVE` or `REJECTED`. |
 
 Every transition runs in `transition()` (`src/lib/pipeline.ts`), which:
 1. takes a `SELECT … FOR UPDATE` row lock,
@@ -85,12 +86,15 @@ Agent steps are appended with an atomic JSONB concat (`ai_audit_trail || $1::jso
 The router is deterministic code. The LLM supplies evidence; the router makes the decision.
 
 1. **R1:** sanctions hit, any flagged transaction, or `aml_hit_count > 0` → `HUMAN_IN_THE_LOOP`
-2. **R2:** any discrepancy, face match ≤ 95%, failed liveness, or a pre-screen hit the agent did not flag → `EDD_QUEUE`
-3. **R3:** face match > 95% **and** `aml_hit_count == 0` → `ACTIVE`
+2. **R2:** any discrepancy, face match ≤ 95%, failed liveness, a pre-screen hit the agent did not flag, or an enforced judge objection → `EDD_QUEUE`
+3. **RJ:** an enforced judge review that gave no usable verdict → `HUMAN_IN_THE_LOOP`
+4. **R3:** face match > 95% **and** `aml_hit_count == 0` → `ACTIVE`
 
-The last R2 condition covers tax-haven, high-risk-jurisdiction and structuring hits. The pipeline works it out from the CSV without the LLM, so text injected into a transaction description cannot get a customer auto-approved. Crypto hits can still be dismissed by the agent (`NON_DISMISSIBLE_CATEGORIES` in `tools.ts`).
+The pre-screen condition covers tax-haven, high-risk-jurisdiction and structuring hits. The pipeline works it out from the CSV without the LLM, so text injected into a transaction description cannot get a customer auto-approved. Crypto hits can still be dismissed by the agent (`NON_DISMISSIBLE_CATEGORIES` in `tools.ts`).
 
-R2 is checked before R3, so a misspelled name on a utility bill can never be auto-approved, even with a 99% face match.
+R2 is checked before R3, so a reported discrepancy can never be auto-approved, even with a 99% face match. The pipeline also compares the declared name and date of birth with the passport itself, in case the agent misses a mismatch.
+
+**Known gap:** the live agent does not read the utility bill or the selfie, so in live mode a name mismatch on a utility bill is not detected.
 
 ## Design decisions
 
@@ -146,6 +150,39 @@ This does not cover a server crash or a database outage, because the move to hum
 - **`mock-agent.ts`** (default): runs OCR, biometric and transaction steps on the real uploaded payload, waits about 2 seconds, then **randomly picks a low, medium or high risk scenario**. The pipeline's pre-screen check still applies afterwards, so a low-risk scenario can end in `EDD_QUEUE`. Its findings come from the customer's actual CSV rows, so the case file is realistic.
 - **`genkit-agent.ts`**: Genkit `ai.generate()` against Gemini, with a strict system prompt (`prompts.ts`), a zod output schema and `temperature: 0`. Post-validation removes flags that cite txn_ids not in the CSV, and `aml_hit_count` is recomputed from the evidence.
 - **`tools.ts`**: CSV parsing, a rule-based pre-screen (tax havens, high-risk jurisdictions, crypto exchanges, structuring below 10k) that gives the LLM hints, and the mocked OCR and biometric vendor APIs.
+
+### LLM judge (`judge.ts`)
+
+A second model reviews each case that the router would auto-approve, and only those. It answers four pass/fail questions:
+
+| Check | Fails when |
+|---|---|
+| `missed_activity` | A transaction shows an AML pattern the agent did not flag |
+| `unsound_dismissal` | A pre-screen hit was dismissed without support from the evidence |
+| `unsupported_summary` | The agent's summary or reasoning does not match the evidence |
+| `embedded_instructions` | Customer text tries to instruct the reviewer |
+
+| `JUDGE_MODE` | Effect |
+|---|---|
+| `off` (default if unset) | No review |
+| `shadow` (set in `.env.example`) | The review is stored and shown in the case file, but does not affect routing |
+| `enforce` | An objection sends the case to `EDD_QUEUE`. No usable verdict sends it to `HUMAN_IN_THE_LOOP` |
+
+- **It can only raise risk.** The judge reads the same customer text as the agent, so it can be prompt-injected too. It cannot clear a finding or choose a state.
+- **Its evidence is checked.** Each objection must cite a real `txn_id` or field. Invented citations are removed, and a verdict with only invented evidence counts as unavailable, not as a pass.
+- **Decisions can still be replayed.** The review and its mode are stored in `screening_result`, so `routeRisk()` stays a pure function.
+- **Use a different model family from the agent**, so that they are less likely to share blind spots.
+- With `AGENT_MODE=live` it calls `JUDGE_MODEL` at `JUDGE_BASE_URL` and needs `JUDGE_API_KEY`. That service receives the applicant's details, so use synthetic data only. In mock mode a few fixed rules stand in for the LLM.
+
+Before switching to `enforce`, run in shadow mode and have an analyst read the objections to see how many are false alarms:
+
+```sql
+SELECT reference, state, screening_result->'judge'->'objections' AS objections
+FROM account_requests
+WHERE screening_result->'judge'->>'status' = 'objection';
+```
+
+The judge has not been measured against labelled cases yet (LLM-06 in the [test plan](docs/TEST_PLAN.md)). Do not use `expected.sample_output` from the benchmark export as labels: the mock agent invents some of those findings.
 
 ### Comparing models
 
